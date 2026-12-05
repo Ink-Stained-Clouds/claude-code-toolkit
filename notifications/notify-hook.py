@@ -23,7 +23,12 @@ def main():
         data = {}
 
     event = data.get("hook_event_name", "")
-    message = data.get("message") or DEFAULT_MESSAGES.get(event, "Claude Code 通知")
+    if event == "PreToolUse":
+        if data.get("tool_name") != "AskUserQuestion":
+            return
+        message = "Claude 有问题需要你回答"
+    else:
+        message = data.get("message") or DEFAULT_MESSAGES.get(event, "Claude Code 通知")
 
     cwd = data.get("cwd", "")
     title = "Claude Code"

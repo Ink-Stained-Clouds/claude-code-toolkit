@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Claude Code status line: rounded-corner box, slim context bar, detailed usage line."""
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 
 # Catppuccin Mocha palette, true 24-bit color (not 256-color approximation).
 def rgb(r, g, b):
@@ -30,13 +35,149 @@ ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 
 def visual_len(s):
-    return len(ANSI_RE.sub("", s))
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1
+               for ch in ANSI_RE.sub("", s))
 
 
 def fmt_k(n):
     if n >= 1000:
         return f"{n / 1000:.1f}k"
     return str(n)
+
+
+def number(value):
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def safe_text(value):
+    return "".join(c for c in str(value) if not unicodedata.category(c).startswith("C"))[:80]
+
+
+def progress_bar(percent, color, width=BAR_WIDTH):
+    filled = round(max(0, min(100, percent)) / 100 * width)
+    return color + "━" * filled + FRAME + "─" * (width - filled) + RESET
+
+
+def usage_records(payload, provider=""):
+    records = []
+
+    def walk(node, inherited):
+        if isinstance(node, list):
+            for child in node:
+                walk(child, inherited)
+        elif isinstance(node, dict):
+            meta = {**inherited, **{k: node[k] for k in ("provider", "name", "label")
+                                    if node.get(k) is not None}}
+            if node.get("status") == "unsupported" or any(
+                k in node for k in ("remaining_percent", "used_percent", "amount")
+            ):
+                records.append({**meta, **node})
+            else:
+                for child in node.values():
+                    walk(child, meta)
+
+    walk(payload, {"provider": provider} if provider else {})
+    return [record for record in records if not provider or record.get("provider") == provider]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_usage(url, provider):
+    cache_file = os.path.join(tempfile.gettempdir(), "claude-toolkit-usage.json")
+    try:
+        with open(cache_file, encoding="utf-8") as f:
+            cached = json.load(f)
+        if (cached["url"] == url and cached["provider"] == provider
+                and 0 <= time.time() - cached["ts"] < (10 if cached["error"] else 60)):
+            return cached["records"], cached["error"]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+
+    records, error = [], None
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+            return [], "无效的额度接口地址"
+        query = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query) if k != "provider"]
+        query.append(("provider", provider))
+        endpoint = parsed._replace(query=urllib.parse.urlencode(query), fragment="").geturl()
+        req = urllib.request.Request(endpoint, headers={"Accept": "application/json"})
+        token = os.environ.get("CLAUDE_USAGE_API_KEY", "").strip()
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        with opener.open(req, timeout=2) as response:
+            records = usage_records(json.load(response), provider)
+    except urllib.error.HTTPError as exc:
+        error = "需鉴权" if exc.code in (401, 403) else f"HTTP {exc.code}"
+    except (OSError, ValueError, TypeError):
+        error = "服务不可用"
+
+    try:
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump({"url": url, "provider": provider, "ts": time.time(),
+                       "records": records, "error": error}, f)
+    except OSError:
+        pass
+    return records, error
+
+
+def quota_target(model):
+    identity = " ".join(str(model.get(k) or "") for k in ("id", "display_name")).lower()
+    explicit = os.environ.get("CLAUDE_USAGE_PROVIDER", "").strip()
+    if explicit:
+        return explicit, identity
+    if "codex" in identity or "gpt" in identity:
+        return "openai-codex", identity
+    if any(name in identity for name in ("claude", "fable", "opus", "sonnet", "haiku")):
+        return "anthropic", identity
+    return "", identity
+
+
+def format_usage(records, error, identity=""):
+    if error:
+        return [f"{SUBTEXT}额度 {WARN}{error}{RESET}"]
+    lines = []
+    for record in records:
+        provider = safe_text(record.get("provider") or "额度")
+        if record.get("status") == "unsupported":
+            lines.append(f"{SUBTEXT}{provider} 不支持查询{RESET}")
+            continue
+        window = record.get("window")
+        window = window if isinstance(window, dict) else {}
+        label = safe_text(record.get("label") or record.get("name") or window.get("label") or window.get("name") or "")
+        scope = record.get("scope")
+        tier = scope.get("tier") if isinstance(scope, dict) else None
+        if provider == "anthropic" and ((tier and str(tier).lower() not in identity)
+                                       or ("fable" in label.lower() and "fable" not in identity)):
+            continue
+        amount = record.get("amount")
+        amount = amount if isinstance(amount, dict) else {}
+        remaining = number(record.get("remaining_percent"))
+        if remaining is None:
+            used = number(record.get("used_percent"))
+            if used is not None:
+                remaining = 100 - used
+            elif amount.get("unit") == "percent":
+                remaining = number(amount.get("remaining"))
+        values = []
+        if remaining is not None:
+            remaining = max(0, min(100, remaining))
+            color = HOT if remaining <= 10 else WARN if remaining <= 30 else OK
+            values.append(f"{progress_bar(remaining, color, width=12)} {SUBTEXT}剩余 {TEXT}{remaining:.0f}%{SUBTEXT}")
+        if amount.get("remaining") is not None and amount.get("unit") != "percent":
+            values.append(f"余额 {safe_text(amount['remaining'])} {safe_text(amount.get('unit') or '')}".rstrip())
+        if values:
+            prefix = f"{provider} {label}".rstrip()
+            lines.append(f"{SUBTEXT}{prefix} " + " · ".join(values) + RESET)
+    return lines
 
 
 def git_info(cwd, session_id):
@@ -84,7 +225,7 @@ def main():
     session_id = data.get("session_id", "nosession")
 
     ctx = data.get("context_window") or {}
-    used_pct = ctx.get("used_percentage")
+    used_pct = number(ctx.get("used_percentage"))
     total_in = ctx.get("total_input_tokens", 0) or 0
     total_out = ctx.get("total_output_tokens", 0) or 0
 
@@ -93,9 +234,18 @@ def main():
     cache_read = usage.get("cache_read_input_tokens", 0) or 0
     cache_create = usage.get("cache_creation_input_tokens", 0) or 0
 
-    rate = data.get("rate_limits") or {}
-    five_h = (rate.get("five_hour") or {}).get("used_percentage")
-    seven_d = (rate.get("seven_day") or {}).get("used_percentage")
+    quota_url = os.environ.get("CLAUDE_USAGE_URL", "").strip()
+    if quota_url:
+        provider, identity = quota_target(data.get("model") or {})
+        quota_lines = format_usage(*fetch_usage(quota_url, provider), identity) if provider else []
+    else:
+        rate = data.get("rate_limits") or {}
+        records = []
+        for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+            used = number((rate.get(key) or {}).get("used_percentage"))
+            if used is not None:
+                records.append({"label": label, "used_percent": used})
+        quota_lines = format_usage(records, None)
 
     cost = data.get("cost") or {}
     total_cost = cost.get("total_cost_usd", 0) or 0
@@ -115,8 +265,7 @@ def main():
     line2 = ""
     if used_pct is not None:
         color = HOT if used_pct >= 90 else WARN if used_pct >= 70 else OK
-        filled = round(used_pct / 100 * BAR_WIDTH)
-        bar = color + "━" * filled + FRAME + "─" * (BAR_WIDTH - filled) + RESET
+        bar = progress_bar(used_pct, color)
         line2 = f"{bar} {color}{used_pct:>3.0f}%{RESET}"
 
     # Content line 3: tokens, cache hit rate, cost/duration, rate limits
@@ -133,18 +282,10 @@ def main():
     mins, secs = divmod(int(duration_ms) // 1000, 60)
     parts3.append(f"{SUBTEXT}${total_cost:.2f}  {mins}m{secs:02d}s{RESET}")
 
-    rate_bits = []
-    if five_h is not None:
-        rate_bits.append(f"5h {five_h:.0f}%")
-    if seven_d is not None:
-        rate_bits.append(f"7d {seven_d:.0f}%")
-    if rate_bits:
-        parts3.append(f"{SUBTEXT}{'  '.join(rate_bits)}{RESET}")
-
     line3 = "  ".join(parts3)
 
     # Wrap all lines in a single rounded box, sized to the widest content line.
-    lines = [l for l in (line1, line2, line3) if l]
+    lines = [l for l in (line1, line2, line3) if l] + quota_lines
     inner_width = max(visual_len(l) for l in lines)
     top = f"{FRAME}╭{'─' * (inner_width + 2)}╮{RESET}"
     bottom = f"{FRAME}╰{'─' * (inner_width + 2)}╯{RESET}"

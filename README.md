@@ -2,8 +2,8 @@
 
 Two small, dependency-light tools for [Claude Code](https://code.claude.com) on Windows:
 
-- **`statusline/`** — a status line showing model, directory, git branch/status, a color-coded context-window bar, token usage, cache hit rate, session cost/duration, and 5-hour/7-day rate limits.
-- **`notifications/`** — Windows 11 toast notifications when Claude finishes responding (`Stop`) or needs your input (`Notification`), using a properly registered notification identity so toasts display reliably and persist in Notification Center.
+- **`statusline/`** — model, directory, Git status, context use, session stats, and remaining quota bars for the current model.
+- **`notifications/`** — Windows toast notifications when Claude finishes responding (`Stop`) or opens a structured question (`AskUserQuestion`).
 
 ## Requirements
 
@@ -30,8 +30,8 @@ Two small, dependency-light tools for [Claude Code](https://code.claude.com) on 
        "Stop": [
          { "hooks": [{ "type": "command", "command": "python C:/path/to/claude-code-toolkit/notifications/notify-hook.py" }] }
        ],
-       "Notification": [
-         { "hooks": [{ "type": "command", "command": "python C:/path/to/claude-code-toolkit/notifications/notify-hook.py" }] }
+       "PreToolUse": [
+         { "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "python C:/path/to/claude-code-toolkit/notifications/notify-hook.py", "async": true }] }
        ]
      }
    }
@@ -41,13 +41,17 @@ Two small, dependency-light tools for [Claude Code](https://code.claude.com) on 
 
 ## How it works
 
-- `statusline.py` reads the JSON Claude Code passes on stdin (documented at [code.claude.com/docs/en/statusline](https://code.claude.com/docs/en/statusline)) and prints a three-line status.
-- `notify-hook.py` reads a hook payload from stdin, extracts a message, and calls `notify.ps1` to show a toast via the Windows Runtime `ToastNotificationManager` API under the registered `ClaudeCode.Notify` identity.
+- `statusline.py` reads the [status-line JSON](https://code.claude.com/docs/en/statusline) from stdin. It uses Claude Code's own context percentage and displays quota as remaining, not used.
+- If upgrading from the previous setup, remove the old `Notification` entry that calls `notify-hook.py` to avoid idle popups. Plain-text questions do not trigger the structured-question toast.
+
+### Optional upstream quotas
+
+Set `CLAUDE_USAGE_URL` to your service's full usage endpoint (for example, `http://127.0.0.1:9000/v1/usage`) in the environment that launches Claude Code. By default, the script uses Claude Code's built-in `rate_limits` and makes no usage request. With the URL set, the script requests only the provider inferred from the model (Claude → `anthropic`, GPT/Codex → `openai-codex`). Set `CLAUDE_USAGE_PROVIDER` to override that mapping for a custom model alias. If the endpoint requires a bearer token, set `CLAUDE_USAGE_API_KEY` separately; use HTTPS on untrusted networks and never commit the key.
 
 ## Known limitations
 
 - Clicking a notification does nothing (no error, no window) — Windows doesn't give unpackaged scripts a supported way to run custom code on toast click without a full MSIX package and a registered COM activator, which is out of scope for a couple of small scripts.
-- The context-window bar and rate-limit fields only populate once your Claude Code version reports `context_window`/`rate_limits` in the status line payload (Claude Code 2.1.80+ for rate limits; check `claude --version` if fields stay empty).
+- The context bar requires `context_window` in the status line payload. Without an upstream URL, quota bars require Claude Code to supply `rate_limits` (Claude Code 2.1.80+).
 
 ## License
 
